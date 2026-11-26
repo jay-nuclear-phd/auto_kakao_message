@@ -15,7 +15,8 @@
  *   - 누구나: 지금 조사 중인 날짜(정오 전=오늘, 정오 후=다음 평일, 한국 시간)에 자기 입력 저장/삭제
  *   - 관리자만: 다른 날짜 저장/삭제, 총원 변경
  *   - 자동 복사: 조사 날짜가 새로 열리면(누가 목록을 불러올 때) 원본 날짜의 입력을 한 번 복사한다.
- *       화~목 ← 전날, 월 ← 지난 목요일, 금 ← 지난주 금요일. 휴가 유형(청원휴가 등)은 복사하지 않는다.
+ *       지난주 같은 요일에서 복사한다. 그날 입력이 하나도 없으면(휴일) 한 주씩 더 거슬러 올라간다(최대 4주).
+ *       휴가 유형(청원휴가 등)은 복사하지 않는다.
  *       그 날짜에 이미 입력한 사람은 건너뛴다. 복사한 날짜는 config 의 carried 에 기록해 다시 복사하지 않는다
  *       (복사된 입력을 지워도 되살아나지 않음).
  *
@@ -110,14 +111,15 @@ function requireOpenOrAdmin(date, auth) {
 /* ---------- 이전 입력 자동 복사 ---------- */
 const DEFAULT_LEAVE = ['청원휴가'];
 
-// 복사해 올 원본 날짜: 화~목 ← 전날, 월 ← 지난 목요일(4일 전), 금 ← 지난주 금요일(7일 전)
-function carrySource(date) {
+// 복사해 올 원본 날짜 후보: 지난주 같은 요일, 그 전 주, … (weeks 주 전까지)
+function carrySources(date, weeks) {
   const p = date.split('-').map(Number);
-  const d = new Date(Date.UTC(p[0], p[1] - 1, p[2]));
-  const back = { 1: 4, 2: 1, 3: 1, 4: 1, 5: 7 }[d.getUTCDay()];
-  if (!back) return null;
-  d.setUTCDate(d.getUTCDate() - back);
-  return Utilities.formatDate(d, 'UTC', 'yyyy-MM-dd');
+  const out = [];
+  for (let w = 1; w <= weeks; w++) {
+    const d = new Date(Date.UTC(p[0], p[1] - 1, p[2] - 7 * w));
+    out.push(Utilities.formatDate(d, 'UTC', 'yyyy-MM-dd'));
+  }
+  return out;
 }
 
 function carryForward() {
@@ -128,11 +130,12 @@ function carryForward() {
   lock.waitLock(10000);
   try {
     if ((configValue('carried') || '') >= target) return; // 기다리는 사이 다른 요청이 복사함
-    const source = carrySource(target);
     const leave = DEFAULT_LEAVE.concat(getConfig().reasons
       .filter(function (r) { return r.type === 'leave'; }).map(function (r) { return r.name; }));
     const sh = entriesSheet();
     const all = readAll(sh);
+    // 지난주 같은 요일부터, 입력이 있는 첫 날짜 (입력이 하나도 없는 날은 휴일로 보고 건너뜀)
+    const source = carrySources(target, 4).find(function (d) { return all.some(function (e) { return e.date === d; }); });
     const have = {};
     all.forEach(function (e) { if (e.date === target) have[e.name] = true; });
     const now = new Date().toISOString();
