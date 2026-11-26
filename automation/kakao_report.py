@@ -177,8 +177,12 @@ def build_message(date: str, kind: str, entries: list[dict], config: dict, unit:
 
     key = lambda e: (first_start(e), e["name"])  # noqa: E731
     absent = [e for e in entries if e["date"] == date and e["status"] == "absent"]
-    is_leave = lambda e: rtype(e["reason"]) == "leave" and is_full_day(e["times"])  # noqa: E731
-    leave_n = sum(1 for e in absent if is_leave(e))  # 출근에서 빼는 사람은 종일 휴가자만
+    # 출근에서 빼는 사람은 종일 휴가자만 (한 사람이 사유를 여러 줄로 쓰면 휴가 유형 줄을 합쳐서 본다)
+    leave_times: dict[str, list[str]] = {}
+    for e in absent:
+        if rtype(e["reason"]) == "leave":
+            leave_times.setdefault(e["name"], []).append(e["times"])
+    leave_n = sum(1 for ts in leave_times.values() if is_full_day(",".join(ts)))
     groups: dict[str, list] = {n: [] for n in (DRAFT_ALWAYS if kind == "draft" else [])}
     for e in absent:
         groups.setdefault(e["reason"], []).append(e)

@@ -22,6 +22,7 @@
  * 시트 구성(없으면 자동 생성):
  *   entries: date | name | status | reason | times | updatedAt
  *            times 예: "08:00~08:30,15:30~17:30"
+ *            한 사람이 같은 날 사유를 여러 개 쓰면 사유마다 한 줄 (setDay 가 그 사람의 그날 줄을 통째로 바꿈)
  *   config : key | value   (reasons: JSON 배열, total: 총원)
  */
 
@@ -53,6 +54,10 @@ function doPost(e) {
       case 'upsert':
         requireOpenOrAdmin(b.entry && b.entry.date, b.auth);
         upsert(b.entry);
+        break;
+      case 'setDay':
+        requireOpenOrAdmin(b.date, b.auth);
+        setDay(b.date, b.name, b.parts);
         break;
       case 'remove':
         requireOpenOrAdmin(b.date, b.auth);
@@ -209,9 +214,36 @@ function upsert(x) {
   const sh = entriesSheet();
   // 앞에 ' 를 붙여 시트가 날짜/시간으로 자동 변환하지 않게 텍스트로 저장
   const row = ["'" + x.date, x.name, x.status, x.reason || '', x.times ? "'" + x.times : '', new Date().toISOString()];
-  const hit = readAll(sh).find(function (e) { return e.date === x.date && e.name === x.name; });
-  if (hit) sh.getRange(hit.row, 1, 1, row.length).setValues([row]);
-  else sh.appendRow(row);
+  const hits = readAll(sh).filter(function (e) { return e.date === x.date && e.name === x.name; });
+  if (hits.length === 1) { sh.getRange(hits[0].row, 1, 1, row.length).setValues([row]); return; }
+  hits.reverse().forEach(function (e) { sh.deleteRow(e.row); });
+  sh.appendRow(row);
+}
+
+// 한 사람의 그날 입력을 사유별 parts [{reason, times}] 로 통째로 바꾼다.
+function setDay(date, name, parts) {
+  if (!Array.isArray(parts) || !parts.length || parts.length > 6) throw new Error('잘못된 입력');
+  const rows = parts.map(function (p) {
+    const x = { date: date, name: name, status: 'absent', reason: p && p.reason, times: p && p.times };
+    validateEntry(x);
+    return x;
+  });
+  const seen = {};
+  rows.forEach(function (x) {
+    if (seen[x.reason]) throw new Error('같은 사유가 두 번 있습니다: ' + x.reason);
+    seen[x.reason] = true;
+  });
+  const ranges = [];
+  rows.forEach(function (x) { x.times.split(',').forEach(function (r) { ranges.push(r.split('~')); }); });
+  ranges.sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; });
+  for (let i = 1; i < ranges.length; i++) {
+    if (ranges[i][0] < ranges[i - 1][1]) throw new Error('사유끼리 시간이 겹칩니다');
+  }
+  removeEntry(date, name);
+  const now = new Date().toISOString();
+  const values = rows.map(function (x) { return ["'" + x.date, x.name, x.status, x.reason, "'" + x.times, now]; });
+  const sh = entriesSheet();
+  sh.getRange(sh.getLastRow() + 1, 1, values.length, ENTRY_COLS.length).setValues(values);
 }
 
 function removeEntry(date, name) {

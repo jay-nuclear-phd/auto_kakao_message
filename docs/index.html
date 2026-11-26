@@ -109,6 +109,11 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 .blk { min-height: 44px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-1); font-size: 14px; font-variant-numeric: tabular-nums; padding: 0; }
 .blk.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
 .timetext { font-size: 15px; font-weight: 700; }
+.blk.used { background: var(--track); color: var(--text-muted); border-style: dashed; }
+.part.multi { margin-top: 16px; padding: 4px 12px 12px; border: 1px solid var(--line); border-radius: 14px; }
+.parthead { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-size: 14px; font-weight: 700; }
+.parthead .linkbtn { color: var(--danger); font-size: 14px; min-height: 32px; }
+.addpart { width: 100%; margin-top: 12px; color: var(--accent); }
 
 .toast { min-height: 20px; font-size: 14px; font-weight: 600; color: var(--good); text-align: center; }
 .toast.err { color: var(--danger); }
@@ -203,12 +208,9 @@ table.hm td.c[data-tip] { cursor: pointer; }
       <datalist id="nameList"></datalist>
 
       <div id="absentFields">
-        <div class="field">
-          <span class="label">사유</span>
-          <div class="row">
-            <select id="reason" aria-label="결강 사유"></select>
-            <button type="button" class="ghost" id="addReasonBtn">+ 추가</button>
-          </div>
+        <div id="parts"></div>
+        <button type="button" class="ghost addpart" id="addPartBtn">+ 다른 시간에 다른 사유 추가</button>
+        <div id="addReasonHome" hidden>
           <div class="subform" id="addReasonForm" hidden>
             <input type="text" id="newReason" placeholder="새 사유 (예: 병가)">
             <div class="seg small" id="reasonTypeSeg">
@@ -220,13 +222,6 @@ table.hm td.c[data-tip] { cursor: pointer; }
               <button type="button" class="ghost" id="saveReason" style="flex:1;color:var(--accent)">추가하기</button>
             </div>
           </div>
-        </div>
-
-        <div class="field">
-          <span class="label">결강 시간 <span class="hint" style="font-weight:400">— 쓰는 30분 칸을 눌러 선택 (다시 누르면 해제)</span></span>
-          <div class="presets" id="presets"></div>
-          <div class="blocks" id="blocks"></div>
-          <div class="timetext" id="timeText"></div>
         </div>
       </div>
     </fieldset>
@@ -403,6 +398,13 @@ function localApi() {
       db.entries = db.entries.filter((e) => !(e.date === entry.date && e.name === entry.name));
       db.entries.push(entry); save(db);
     },
+    async setDay(date, name, parts) {
+      const db = load();
+      db.entries = db.entries.filter((e) => !(e.date === date && e.name === name));
+      const now = new Date().toISOString();
+      parts.forEach((p) => db.entries.push({ date, name, status: 'absent', reason: p.reason, times: p.times, updatedAt: now }));
+      save(db);
+    },
     async remove(date, name) {
       const db = load(); db.entries = db.entries.filter((e) => !(e.date === date && e.name === name)); save(db);
     },
@@ -433,6 +435,7 @@ function remoteApi(url) {
       return true;
     },
     upsert: (entry) => post({ action: 'upsert', entry }),
+    setDay: (date, name, parts) => post({ action: 'setDay', date, name, parts }),
     remove: (date, name) => post({ action: 'remove', date, name }),
     addReason: (reason) => post({ action: 'addReason', reason }),
     setTotal: (total) => post({ action: 'setTotal', total }),
@@ -449,7 +452,7 @@ const S = {
   months: {},             // 'YYYY-MM' -> entries[]
   reasons: DEFAULT_REASONS.slice(),
   total: CONFIG.DEFAULT_TOTAL,
-  form: { reason: '육아시간', slots: new Set() },
+  form: { parts: [{ reason: '육아시간', slots: new Set() }], active: 0 }, // 사유별 시간 (시간대마다 사유가 다를 수 있음)
   kind: null,             // 사용자가 직접 고른 문구 종류 (없으면 자동)
   newReasonType: 'leave',
   admin: store.get('kd_admin', null, true), // {id, pw} — 이 탭에서만 유지
@@ -488,8 +491,26 @@ function entriesBetween(from, to) {
   return out;
 }
 const reasonType = (name) => (S.reasons.find((r) => r.name === name) || { type: 'time' }).type;
-// 출근에서 빼는 휴가: 휴가 유형 + 하루 전체. 반일 휴가는 시간 사용처럼 사유별 항목으로 표시
-const isLeave = (e) => reasonType(e.reason) === 'leave' && isFullDay(e);
+// 한 사람이 같은 날 여러 사유를 쓰면 사유마다 한 줄 → 사람·날짜 단위로 합친다.
+// 출근에서 빼는 휴가(leave): 휴가 유형 줄들을 합쳐 하루 전체를 덮을 때. 반일 휴가는 시간 사용처럼 사유별 항목으로 표시
+function mergePeople(entries) {
+  const m = new Map();
+  for (const e of entries) {
+    if (e.status !== 'absent') continue;
+    const k = `${e.date}|${e.name}`;
+    if (!m.has(k)) m.set(k, { date: e.date, name: e.name, status: 'absent', parts: [] });
+    m.get(k).parts.push(e);
+  }
+  return [...m.values()].map((p) => {
+    p.parts.sort(byTimeName);
+    p.times = p.parts.flatMap((e) => parseRanges(e.times)).sort((a, b) => a[0].localeCompare(b[0])).map(([a, b]) => `${a}~${b}`).join(',');
+    p.reason = p.parts.map((e) => e.reason).join('·');
+    const lv = p.parts.filter((e) => reasonType(e.reason) === 'leave').map((e) => e.times).join(',');
+    p.leave = !!lv && isFullDay({ times: lv });
+    return p;
+  });
+}
+const isLeave = (p) => p.leave;
 
 /* ================= 입력 폼 ================= */
 function renderDateNav() {
@@ -511,43 +532,67 @@ function renderLock() {
   $('totalBtn').hidden = !S.admin;
 }
 
-function renderReasons() {
-  const sel = $('reason');
-  const cur = S.form.reason;
-  sel.innerHTML = S.reasons.map((r) => `<option value="${esc(r.name)}">${esc(r.name)}${r.type === 'leave' ? ' (휴가)' : ''}</option>`).join('');
-  if (S.reasons.some((r) => r.name === cur)) sel.value = cur; else { S.form.reason = S.reasons[0].name; sel.value = S.form.reason; }
-}
-
 const PRESETS = ['08:30~17:30', '08:30~12:00', '13:00~17:30', '15:30~17:30'];
-function renderPresets() {
-  $('presets').innerHTML = PRESETS.map((p) => `<button type="button" data-p="${p}">${p}</button>`).join('')
-    + '<button type="button" class="clear" data-p="">선택 해제</button>';
+const PRESETS_HTML = PRESETS.map((p) => `<button type="button" data-p="${p}">${p}</button>`).join('')
+  + '<button type="button" class="clear" data-p="">선택 해제</button>';
+// k번째 사유 말고 다른 사유가 쓰는 칸
+function usedByOthers(k) {
+  const s = new Set();
+  S.form.parts.forEach((p, j) => { if (j !== k) p.slots.forEach((i) => s.add(i)); });
+  return s;
 }
-function renderBlocks() {
-  const slots = S.form.slots;
-  let html = '';
-  for (let i = 0; i < NSLOTS; i++) {
-    const on = slots.has(i);
-    html += `<button type="button" class="blk${on ? ' on' : ''}" data-i="${i}" aria-pressed="${on}" aria-label="${fromMin(slotStart(i))}부터 30분">${fromMin(slotStart(i)).replace(/^0/, '')}</button>`;
-  }
-  $('blocks').innerHTML = html;
-  if (!slots.size) { $('timeText').textContent = '시간을 선택하세요'; return; }
-  $('timeText').textContent = `${dispTimes(slotsToTimes(slots))} (${fmtH(slots.size * 0.5)}시간)`;
+function renderParts() {
+  const parts = S.form.parts;
+  parts.forEach((p) => { if (!S.reasons.some((r) => r.name === p.reason)) p.reason = S.reasons[0].name; });
+  const multi = parts.length > 1;
+  $('addReasonHome').appendChild($('addReasonForm')); // 다시 그리기 전에 밖으로 빼 둠
+  $('parts').innerHTML = parts.map((p, k) => {
+    const used = usedByOthers(k);
+    let blocks = '';
+    for (let i = 0; i < NSLOTS; i++) {
+      const on = p.slots.has(i), u = used.has(i);
+      const t = fromMin(slotStart(i));
+      blocks += `<button type="button" class="blk${on ? ' on' : ''}${u ? ' used' : ''}" data-i="${i}" aria-pressed="${on}"${u ? ' disabled' : ''} aria-label="${t}부터 30분${u ? ' (다른 사유)' : ''}">${t.replace(/^0/, '')}</button>`;
+    }
+    const opts = S.reasons.map((r) => `<option value="${esc(r.name)}"${r.name === p.reason ? ' selected' : ''}>${esc(r.name)}${r.type === 'leave' ? ' (휴가)' : ''}</option>`).join('');
+    const tt = p.slots.size ? `${dispTimes(slotsToTimes(p.slots))} (${fmtH(p.slots.size * 0.5)}시간)` : '시간을 선택하세요';
+    return `<div class="part${multi ? ' multi' : ''}" data-k="${k}">
+      ${multi ? `<div class="parthead"><span>사유 ${k + 1}</span><button type="button" class="linkbtn" data-act="del">이 사유 빼기</button></div>` : ''}
+      <div class="field reasonfield">
+        <span class="label">사유</span>
+        <div class="row">
+          <select data-act="reason" aria-label="결강 사유 ${k + 1}">${opts}</select>
+          <button type="button" class="ghost" data-act="newReason">+ 추가</button>
+        </div>
+      </div>
+      <div class="field">
+        <span class="label">결강 시간 <span class="hint" style="font-weight:400">— 쓰는 30분 칸을 눌러 선택 (다시 누르면 해제)</span></span>
+        <div class="presets">${PRESETS_HTML}</div>
+        <div class="blocks">${blocks}</div>
+        <div class="timetext">${tt}</div>
+      </div>
+    </div>`;
+  }).join('');
+  const act = $('parts').querySelector(`.part[data-k="${Math.min(S.form.active, parts.length - 1)}"] .reasonfield`);
+  if (act) act.appendChild($('addReasonForm'));
+  $('addPartBtn').hidden = parts.length >= Math.min(6, S.reasons.length);
 }
 
 let formSource = 'new';
 function loadFormForTarget() {
   const name = normName($('name').value);
-  const existing = name ? entriesOn(S.target).find((e) => e.name === name && e.status === 'absent') : null;
-  if (existing) {
-    if (existing.reason) S.form.reason = existing.reason;
-    S.form.slots = timesToSlots(existing.times);
+  const existing = name ? entriesOn(S.target).filter((e) => e.name === name && e.status === 'absent').sort(byTimeName) : [];
+  const toPart = (p) => ({ reason: p.reason || '육아시간', slots: timesToSlots(p.times) });
+  if (existing.length) {
+    S.form.parts = existing.map(toPart);
     formSource = 'saved';
   } else {
-    S.form.reason = prefs.reason || '육아시간';
-    S.form.slots = timesToSlots(prefs.times || (prefs.start && prefs.end ? `${prefs.start}~${prefs.end}` : ''));
-    formSource = prefs.times ? 'prefs' : 'new';
+    // 예전 형식(reason/times 하나, start/end)도 읽는다
+    const pp = prefs.parts || (prefs.times || prefs.start ? [{ reason: prefs.reason, times: prefs.times || `${prefs.start}~${prefs.end}` }] : null);
+    S.form.parts = pp && pp.length ? pp.map(toPart) : [{ reason: prefs.reason || '육아시간', slots: new Set() }];
+    formSource = pp && pp.some((p) => p.times) ? 'prefs' : 'new';
   }
+  S.form.active = 0;
   renderForm();
 }
 function renderFormState() {
@@ -560,7 +605,7 @@ function renderFormState() {
   else el.innerHTML = `📝 <b>${esc(name)}</b> · 아직 저장 안 됨`;
 }
 function renderForm() {
-  renderDateNav(); renderReasons(); renderBlocks(); renderFormState(); renderLock();
+  renderDateNav(); renderParts(); renderFormState(); renderLock();
 }
 
 function toast(id, text, err = false) {
@@ -573,15 +618,23 @@ async function save() {
   const name = normName($('name').value);
   if (!name) { toast('toast', '이름을 입력하세요', true); $('name').focus(); return; }
   $('name').value = name;
-  if (!S.form.slots.size) { toast('toast', '결강 시간을 선택하세요', true); return; }
-  const entry = { date: S.target, name, status: 'absent', reason: S.form.reason, times: slotsToTimes(S.form.slots), updatedAt: new Date().toISOString() };
+  const parts = S.form.parts;
+  const empty = parts.findIndex((p) => !p.slots.size);
+  if (empty >= 0) { toast('toast', parts.length > 1 ? `사유 ${empty + 1}의 시간을 선택하세요` : '결강 시간을 선택하세요', true); return; }
+  // 같은 사유가 두 번 있으면 시간을 합친다
+  const merged = new Map();
+  for (const p of parts) merged.set(p.reason, new Set([...(merged.get(p.reason) || []), ...p.slots]));
+  const list = [...merged].map(([reason, slots]) => ({ reason, times: slotsToTimes(slots) }))
+    .sort((a, b) => a.times.localeCompare(b.times));
+  const date = S.target, now = new Date().toISOString();
+  const rows = list.map((p) => ({ date, name, status: 'absent', reason: p.reason, times: p.times, updatedAt: now }));
   $('saveBtn').disabled = true;
   try {
-    await api.upsert(entry);
-    const k = monthKey(entry.date);
-    S.months[k] = (S.months[k] || []).filter((e) => !(e.date === entry.date && e.name === name)).concat(entry);
-    Object.assign(prefs, { name, reason: entry.reason, times: entry.times });
-    delete prefs.start; delete prefs.end; delete prefs.status;
+    if (rows.length === 1) await api.upsert(rows[0]); else await api.setDay(date, name, list);
+    const k = monthKey(date);
+    S.months[k] = (S.months[k] || []).filter((e) => !(e.date === date && e.name === name)).concat(rows);
+    Object.assign(prefs, { name, parts: list });
+    delete prefs.reason; delete prefs.times; delete prefs.start; delete prefs.end; delete prefs.status;
     store.set('kd_prefs', prefs);
     formSource = 'saved';
     toast('toast', '저장됐어요 ✓');
@@ -628,7 +681,7 @@ function quoteLine(date, kind) {
 }
 function buildMessage(date, kind) {
   const absent = entriesOn(date).filter((e) => e.status === 'absent');
-  const leaveN = absent.filter(isLeave).length;  // 출근에서 빼는 사람은 종일 휴가자만
+  const leaveN = mergePeople(absent).filter(isLeave).length;  // 출근에서 빼는 사람은 종일 휴가자만
   const groups = new Map((kind === 'draft' ? DRAFT_ALWAYS : []).map((n) => [n, []]));
   absent.forEach((e) => {
     if (!groups.has(e.reason)) groups.set(e.reason, []);
@@ -657,7 +710,7 @@ function renderMessage() {
   document.querySelectorAll('#kindSeg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.kind === kind)));
   $('copyDate').textContent = `· ${shortDate(S.target)}`;
   $('msg').textContent = buildMessage(S.target, kind);
-  const absent = entriesOn(S.target).filter((e) => e.status === 'absent');
+  const absent = mergePeople(entriesOn(S.target));
   const leaveN = absent.filter(isLeave).length;
   $('stats').innerHTML = [
     [absent.length, '결강'],
@@ -699,14 +752,15 @@ function periodLabel(days) {
   if (S.view === 'week') return `${shortDate(days[0])} ~ ${shortDate(days[days.length - 1])}`;
   const d = parseYmd(S.anchor); return `${d.getFullYear()}년 ${d.getMonth() + 1}월`;
 }
-function tipFor(e) {
-  return `${e.name}\n${shortDate(e.date)} · ${e.reason}\n${dispTimes(e.times)} (${fmtH(hoursOf(e))}시간)`;
+function tipFor(p) {
+  if (p.parts.length === 1) return `${p.name}\n${shortDate(p.date)} · ${p.reason}\n${dispTimes(p.times)} (${fmtH(hoursOf(p))}시간)`;
+  return `${p.name}\n${shortDate(p.date)}` + p.parts.map((e) => `\n${e.reason} ${dispTimes(e.times)}`).join('') + `\n합계 ${fmtH(hoursOf(p))}시간`;
 }
 function renderDash() {
   document.querySelectorAll('#viewSeg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === S.view)));
   const days = periodDays();
   $('periodText').textContent = periodLabel(days);
-  const entries = entriesBetween(days[0], days[days.length - 1]).filter((e) => e.status === 'absent' && days.includes(e.date));
+  const entries = mergePeople(entriesBetween(days[0], days[days.length - 1]).filter((e) => days.includes(e.date)));
   const body = $('dashBody');
   if (S.view === 'month') { renderMonth(body, entries); return; }
   if (!entries.length) { body.innerHTML = `<div class="empty">이 기간에는 결강이 없어요</div>`; return; }
@@ -841,22 +895,40 @@ $('name').addEventListener('change', () => {
   prefs.name = n; store.set('kd_prefs', prefs);
   loadFormForTarget();
 });
-$('reason').onchange = () => {
-  S.form.reason = $('reason').value;
-  // 휴가류인데 시간이 비어 있으면 08:30~17:30 으로 채움
-  if (reasonType(S.form.reason) === 'leave' && !S.form.slots.size) { S.form.slots = timesToSlots('08:30~17:30'); renderBlocks(); }
+const withoutOthers = (k, slots) => { const used = usedByOthers(k); return new Set([...slots].filter((i) => !used.has(i))); };
+$('parts').addEventListener('change', (ev) => {
+  const sel = ev.target.closest('select[data-act="reason"]'); if (!sel) return;
+  const k = Number(sel.closest('.part').dataset.k), p = S.form.parts[k];
+  if (S.form.parts.some((q, j) => j !== k && q.reason === sel.value)) {
+    toast('toast', `'${sel.value}'은(는) 이미 위에 있어요. 그 사유에 시간을 더 고르세요`, true);
+    sel.value = p.reason; return;
+  }
+  p.reason = sel.value; S.form.active = k;
+  // 휴가류인데 시간이 비어 있으면 08:30~17:30 으로 채움 (다른 사유가 쓰는 칸은 빼고)
+  if (reasonType(p.reason) === 'leave' && !p.slots.size) p.slots = withoutOthers(k, timesToSlots('08:30~17:30'));
+  renderParts();
+});
+$('parts').addEventListener('click', (ev) => {
+  const part = ev.target.closest('.part'); if (!part) return;
+  const k = Number(part.dataset.k), p = S.form.parts[k];
+  const b = ev.target.closest('button'); if (!b || b.closest('#addReasonForm')) return;
+  if (b.dataset.act === 'del') { S.form.parts.splice(k, 1); S.form.active = 0; renderParts(); return; }
+  if (b.dataset.act === 'newReason') { S.form.active = k; renderParts(); $('addReasonForm').hidden = false; $('newReason').focus(); return; }
+  if (b.dataset.p !== undefined) { p.slots = withoutOthers(k, timesToSlots(b.dataset.p)); renderParts(); return; }
+  if (b.classList.contains('blk')) {
+    const i = Number(b.dataset.i);
+    if (p.slots.has(i)) p.slots.delete(i); else p.slots.add(i);
+    renderParts();
+  }
+});
+$('addPartBtn').onclick = () => {
+  const taken = new Set(S.form.parts.map((p) => p.reason));
+  const r = S.reasons.find((x) => !taken.has(x.name)); if (!r) return;
+  S.form.parts.push({ reason: r.name, slots: new Set() });
+  S.form.active = S.form.parts.length - 1;
+  renderParts();
+  $('parts').lastElementChild.scrollIntoView({ behavior: 'smooth', block: 'start' });
 };
-$('presets').onclick = (ev) => {
-  const b = ev.target.closest('button'); if (!b) return;
-  S.form.slots = timesToSlots(b.dataset.p); renderBlocks();
-};
-$('blocks').onclick = (ev) => {
-  const b = ev.target.closest('.blk'); if (!b) return;
-  const i = Number(b.dataset.i);
-  if (S.form.slots.has(i)) S.form.slots.delete(i); else S.form.slots.add(i);
-  renderBlocks();
-};
-$('addReasonBtn').onclick = () => { $('addReasonForm').hidden = false; $('newReason').focus(); };
 $('cancelReason').onclick = () => { $('addReasonForm').hidden = true; $('newReason').value = ''; };
 $('reasonTypeSeg').onclick = (ev) => {
   const b = ev.target.closest('button'); if (!b) return;
@@ -870,9 +942,10 @@ $('saveReason').onclick = async () => {
   try {
     await api.addReason(r);
     if (!S.reasons.some((x) => x.name === name)) S.reasons.push(r);
-    S.form.reason = name;
+    const k = Math.min(S.form.active, S.form.parts.length - 1);
+    if (!S.form.parts.some((p, j) => j !== k && p.reason === name)) S.form.parts[k].reason = name;
     $('addReasonForm').hidden = true; $('newReason').value = '';
-    renderReasons(); renderMessage();
+    renderParts(); renderMessage();
     toast('toast', `사유 '${name}' 추가됨`);
   } catch (err) { toast('toast', `추가 실패: ${err.message}`, true); }
 };
@@ -958,7 +1031,7 @@ setInterval(() => {
   $('modeBadge').textContent = api.demo ? '미리보기 · 이 기기에만 저장' : '공유 저장';
   $('demoTools').hidden = !api.demo;
   if (prefs.name) $('name').value = prefs.name;
-  renderPresets(); renderLegend();
+  renderLegend();
   renderDateNav(); renderLock();
   fetch('quotes.json').then((r) => r.json()).then((q) => { QUOTES = q; renderMessage(); }).catch(() => {});
   try { await ensureMonths([monthKey(S.target), ...dashMonths()]); }
