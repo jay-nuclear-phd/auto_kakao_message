@@ -177,12 +177,17 @@ def build_message(date: str, kind: str, entries: list[dict], config: dict, unit:
 
     key = lambda e: (first_start(e), e["name"])  # noqa: E731
     absent = [e for e in entries if e["date"] == date and e["status"] == "absent"]
-    # 출근에서 빼는 사람은 종일 휴가자만 (한 사람이 사유를 여러 줄로 쓰면 휴가 유형 줄을 합쳐서 본다)
-    leave_times: dict[str, list[str]] = {}
+    # 출근에서 빼는 사람: 사유와 관계없이 그 사람의 그날 줄을 모두 합쳐 08:30~17:30 전체를 덮을 때 (휴가·파견 등).
+    # 휴가 유형 줄이 있으면 '휴가', 아니면 '파견'으로 센다 (index.html mergePeople/outSummary 와 동일)
+    by_person: dict[str, list[dict]] = {}
     for e in absent:
-        if rtype(e["reason"]) == "leave":
-            leave_times.setdefault(e["name"], []).append(e["times"])
-    leave_n = sum(1 for ts in leave_times.values() if is_full_day(",".join(ts)))
+        by_person.setdefault(e["name"], []).append(e)
+    out_count = {"휴가": 0, "파견": 0}
+    for parts in by_person.values():
+        if is_full_day(",".join(p["times"] for p in parts)):
+            out_count["휴가" if any(rtype(p["reason"]) == "leave" for p in parts) else "파견"] += 1
+    out_n = sum(out_count.values())
+    out_text = "".join(f"{k} {n}명, " for k, n in out_count.items() if n)
     groups: dict[str, list] = {n: [] for n in (DRAFT_ALWAYS if kind == "draft" else [])}
     for e in absent:
         groups.setdefault(e["reason"], []).append(e)
@@ -190,7 +195,7 @@ def build_message(date: str, kind: str, entries: list[dict], config: dict, unit:
     rank = lambda n: (0 if rtype(n) == "leave" else 100) + (ITEM_ORDER.index(n) if n in ITEM_ORDER else 99)  # noqa: E731
     ordered = sorted(groups.items(), key=lambda kv: (rank(kv[0]), kv[0]))
 
-    items = [f"출근현황 : 총원 {total}명, {f'휴가 {leave_n}명, ' if leave_n else ''}출근 {total - leave_n}명"]
+    items = [f"출근현황 : 총원 {total}명, {out_text}출근 {total - out_n}명"]
     for r, lst in ordered:
         lst.sort(key=key)
         items.append("\n".join([f"{r} : {len(lst)}명"] + [f" * {e['name']}({disp_times(e['times'])})" for e in lst]))

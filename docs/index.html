@@ -492,7 +492,8 @@ function entriesBetween(from, to) {
 }
 const reasonType = (name) => (S.reasons.find((r) => r.name === name) || { type: 'time' }).type;
 // 한 사람이 같은 날 여러 사유를 쓰면 사유마다 한 줄 → 사람·날짜 단위로 합친다.
-// 출근에서 빼는 휴가(leave): 휴가 유형 줄들을 합쳐 하루 전체를 덮을 때. 반일 휴가는 시간 사용처럼 사유별 항목으로 표시
+// 출근에서 빼는 사람(out): 사유와 관계없이 그날 줄을 모두 합쳐 08:30~17:30 전체를 덮을 때 (휴가·파견 등).
+// outLabel: 휴가 유형 줄이 있으면 '휴가', 아니면 '파견' (출근현황 줄에 `파견 1명`처럼 표시)
 function mergePeople(entries) {
   const m = new Map();
   for (const e of entries) {
@@ -505,12 +506,17 @@ function mergePeople(entries) {
     p.parts.sort(byTimeName);
     p.times = p.parts.flatMap((e) => parseRanges(e.times)).sort((a, b) => a[0].localeCompare(b[0])).map(([a, b]) => `${a}~${b}`).join(',');
     p.reason = p.parts.map((e) => e.reason).join('·');
-    const lv = p.parts.filter((e) => reasonType(e.reason) === 'leave').map((e) => e.times).join(',');
-    p.leave = !!lv && isFullDay({ times: lv });
+    p.out = isFullDay({ times: p.times });
+    p.outLabel = p.parts.some((e) => reasonType(e.reason) === 'leave') ? '휴가' : '파견';
     return p;
   });
 }
-const isLeave = (p) => p.leave;
+const isOut = (p) => p.out;
+// 출근현황 줄의 제외 인원: `휴가 1명, 파견 1명, ` (휴가 먼저)
+function outSummary(people) {
+  const out = people.filter(isOut);
+  return ['휴가', '파견'].map((k) => [k, out.filter((p) => p.outLabel === k).length]).filter(([, n]) => n).map(([k, n]) => `${k} ${n}명, `).join('');
+}
 
 /* ================= 입력 폼 ================= */
 function renderDateNav() {
@@ -681,7 +687,8 @@ function quoteLine(date, kind) {
 }
 function buildMessage(date, kind) {
   const absent = entriesOn(date).filter((e) => e.status === 'absent');
-  const leaveN = mergePeople(absent).filter(isLeave).length;  // 출근에서 빼는 사람은 종일 휴가자만
+  const people = mergePeople(absent);
+  const outN = people.filter(isOut).length;  // 출근에서 빼는 사람은 하루 전체(08:30~17:30) 빠지는 사람만
   const groups = new Map((kind === 'draft' ? DRAFT_ALWAYS : []).map((n) => [n, []]));
   absent.forEach((e) => {
     if (!groups.has(e.reason)) groups.set(e.reason, []);
@@ -693,7 +700,7 @@ function buildMessage(date, kind) {
 
   const total = S.total;
   const items = [];
-  items.push(`출근현황 : 총원 ${total}명, ${leaveN ? `휴가 ${leaveN}명, ` : ''}출근 ${total - leaveN}명`);
+  items.push(`출근현황 : 총원 ${total}명, ${outSummary(people)}출근 ${total - outN}명`);
   for (const [r, list] of ordered) {
     list.sort(byTimeName);
     items.push([`${r} : ${list.length}명`, ...list.map((e) => ` * ${e.name}(${dispTimes(e.times)})`)].join('\n'));
@@ -711,11 +718,11 @@ function renderMessage() {
   $('copyDate').textContent = `· ${shortDate(S.target)}`;
   $('msg').textContent = buildMessage(S.target, kind);
   const absent = mergePeople(entriesOn(S.target));
-  const leaveN = absent.filter(isLeave).length;
+  const outN = absent.filter(isOut).length;
   $('stats').innerHTML = [
     [absent.length, '결강'],
-    [leaveN, '휴가'],
-    [`${S.total - leaveN}/${S.total}`, '출근'],
+    [outN, '출근 제외'],
+    [`${S.total - outN}/${S.total}`, '출근'],
   ].map(([v, k]) => `<div class="stat"><div class="v">${v}</div><div class="k">${k}</div></div>`).join('');
   $('totalText').textContent = `${S.total}명`;
 }
@@ -774,7 +781,7 @@ function renderDash() {
       <div class="stats" style="margin-top:12px">
         <div class="stat"><div class="v">${entries.length}</div><div class="k">결강 인원</div></div>
         <div class="stat"><div class="v">${fmtH(total)}</div><div class="k">총 결강 시간</div></div>
-        <div class="stat"><div class="v">${entries.filter(isLeave).length}</div><div class="k">휴가</div></div>
+        <div class="stat"><div class="v">${entries.filter(isOut).length}</div><div class="k">출근 제외</div></div>
       </div>
       <div class="tl">
         ${entries.map((e) => {
