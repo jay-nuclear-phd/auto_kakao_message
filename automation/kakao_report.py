@@ -165,6 +165,13 @@ def quote_line(date: str, kind: str) -> str:
     return f'\n\n오늘의 한마디: "{text}" - {who}'
 
 
+DISPATCH_RE = re.compile(r"파견|기술유지비행")  # 파견으로 세는 사유 (index.html isDispatch 와 같게)
+
+
+def is_dispatch(reason: str) -> bool:
+    return bool(DISPATCH_RE.search(reason or ""))
+
+
 def build_message(date: str, kind: str, entries: list[dict], config: dict, unit: str) -> str:
     extra = [r for r in (config.get("reasons") or []) if not any(d["name"] == r.get("name") for d in DEFAULT_REASONS)]
     reasons = DEFAULT_REASONS + extra
@@ -178,21 +185,21 @@ def build_message(date: str, kind: str, entries: list[dict], config: dict, unit:
     key = lambda e: (first_start(e), e["name"])  # noqa: E731
     absent = [e for e in entries if e["date"] == date and e["status"] == "absent"]
     # 출근에서 빼는 사람: 사유와 관계없이 그 사람의 그날 줄을 모두 합쳐 08:30~17:30 전체를 덮을 때 (휴가·파견 등).
-    # 휴가 유형 줄이 있으면 '휴가', 아니면 '파견'으로 센다 (index.html mergePeople/outSummary 와 동일)
+    # 파견 사유(기술유지비행 등) 줄이 있으면 '파견', 아니면 '휴가'로 센다 (index.html mergePeople/outSummary 와 동일)
     by_person: dict[str, list[dict]] = {}
     for e in absent:
         by_person.setdefault(e["name"], []).append(e)
     out_count = {"휴가": 0, "파견": 0}
     for parts in by_person.values():
         if is_full_day(",".join(p["times"] for p in parts)):
-            out_count["휴가" if any(rtype(p["reason"]) == "leave" for p in parts) else "파견"] += 1
+            out_count["파견" if any(is_dispatch(p["reason"]) for p in parts) else "휴가"] += 1
     out_n = sum(out_count.values())
     out_text = "".join(f"{k} {n}명, " for k, n in out_count.items() if n)
     groups: dict[str, list] = {n: [] for n in (DRAFT_ALWAYS if kind == "draft" else [])}
     for e in absent:
         groups.setdefault(e["reason"], []).append(e)
-    # 휴가 유형(반일 포함)을 먼저, 그다음 시간 사용 항목
-    rank = lambda n: (0 if rtype(n) == "leave" else 100) + (ITEM_ORDER.index(n) if n in ITEM_ORDER else 99)  # noqa: E731
+    # 휴가 유형(반일 포함)을 먼저, 그다음 파견, 그다음 시간 사용 항목
+    rank = lambda n: (0 if rtype(n) == "leave" else 50 if is_dispatch(n) else 100) + (ITEM_ORDER.index(n) if n in ITEM_ORDER else 49)  # noqa: E731
     ordered = sorted(groups.items(), key=lambda kv: (rank(kv[0]), kv[0]))
 
     items = [f"출근현황 : 총원 {total}명, {out_text}출근 {total - out_n}명"]

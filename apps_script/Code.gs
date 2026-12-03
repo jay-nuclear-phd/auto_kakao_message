@@ -16,7 +16,7 @@
  *   - 관리자만: 다른 날짜 저장/삭제, 총원 변경
  *   - 자동 복사: 조사 날짜가 새로 열리면(누가 목록을 불러올 때) 원본 날짜의 입력을 한 번 복사한다.
  *       지난주 같은 요일에서 복사한다. 그날 입력이 하나도 없으면(휴일) 한 주씩 더 거슬러 올라간다(최대 4주).
- *       휴가 유형(청원휴가 등)은 복사하지 않는다.
+ *       휴가 유형(청원휴가 등)과 파견(기술유지비행 등)은 복사하지 않는다.
  *       그 날짜에 이미 입력한 사람은 건너뛴다. 복사한 날짜는 config 의 carried 에 기록해 다시 복사하지 않는다
  *       (복사된 입력을 지워도 되살아나지 않음).
  *
@@ -34,6 +34,7 @@ function doGet(e) {
   try {
     const p = e.parameter || {};
     if (p.action === 'list') {
+      migrateReasons();
       carryForward();
       return json({ ok: true, entries: listEntries(p.from, p.to), config: getConfig() });
     }
@@ -108,6 +109,29 @@ function requireOpenOrAdmin(date, auth) {
   if (!isAdmin(auth)) throw new Error('조사 중인 날짜가 아니라서 관리자 로그인이 필요합니다');
 }
 
+/* ---------- 지운 사유 정리 ---------- */
+// 지운 사유 → 옮길 사유. 사유 목록에 옛 사유가 남아 있으면 (목록을 불러올 때 한 번) 입력을 옮기고 목록에서 뺀다.
+const REASON_RENAMES = { '기술유지비행 파견': '기술유지비행 (파견)' };
+
+function migrateReasons() {
+  const isOld = function (r) { return Object.prototype.hasOwnProperty.call(REASON_RENAMES, r.name); };
+  if (!getConfig().reasons.some(isOld)) return;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const reasons = getConfig().reasons;
+    if (!reasons.some(isOld)) return;
+    const sh = entriesSheet();
+    readAll(sh).forEach(function (e) {
+      const to = REASON_RENAMES[e.reason];
+      if (to) sh.getRange(e.row, ENTRY_COLS.indexOf('reason') + 1).setValue(to);
+    });
+    setConfig('reasons', JSON.stringify(reasons.filter(function (r) { return !isOld(r); })));
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 /* ---------- 이전 입력 자동 복사 ---------- */
 const DEFAULT_LEAVE = ['청원휴가'];
 
@@ -140,7 +164,7 @@ function carryForward() {
     all.forEach(function (e) { if (e.date === target) have[e.name] = true; });
     const now = new Date().toISOString();
     const rows = all
-      .filter(function (e) { return e.date === source && e.status === 'absent' && leave.indexOf(e.reason) < 0 && !have[e.name]; })
+      .filter(function (e) { return e.date === source && e.status === 'absent' && leave.indexOf(e.reason) < 0 && !/파견|기술유지비행/.test(e.reason) && !have[e.name]; })
       .map(function (e) { return ["'" + target, e.name, e.status, e.reason, "'" + e.times, now]; });
     if (rows.length) sh.getRange(sh.getLastRow() + 1, 1, rows.length, ENTRY_COLS.length).setValues(rows);
     setConfig('carried', "'" + target);
