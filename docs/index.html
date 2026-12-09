@@ -514,6 +514,10 @@ function mergePeople(entries) {
   });
 }
 const isOut = (p) => p.out;
+// 조기출근 미실시는 결강이 아니다 → 결강 집계(상단 결강 수, 대시보드)에서는 그 줄을 빼고 합친다.
+// 다른 사유(예: 육아시간)도 있으면 그 시간만큼 결강. 카톡 문구에는 사유 항목으로 그대로 나온다.
+const isNotAbsence = (e) => /조기\s*출근/.test(e.reason || '');
+const absencePeople = (entries) => mergePeople(entries.filter((e) => !isNotAbsence(e)));
 // 출근현황 줄의 제외 인원: `휴가 1명, 파견 1명, ` (휴가 먼저)
 function outSummary(people) {
   const out = people.filter(isOut);
@@ -719,7 +723,7 @@ function renderMessage() {
   document.querySelectorAll('#kindSeg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.kind === kind)));
   $('copyDate').textContent = `· ${shortDate(S.target)}`;
   $('msg').textContent = buildMessage(S.target, kind);
-  const absent = mergePeople(entriesOn(S.target));
+  const absent = absencePeople(entriesOn(S.target));
   const outN = absent.filter(isOut).length;
   $('stats').innerHTML = [
     [absent.length, '결강'],
@@ -769,7 +773,7 @@ function renderDash() {
   document.querySelectorAll('#viewSeg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === S.view)));
   const days = periodDays();
   $('periodText').textContent = periodLabel(days);
-  const entries = mergePeople(entriesBetween(days[0], days[days.length - 1]).filter((e) => days.includes(e.date)));
+  const entries = absencePeople(entriesBetween(days[0], days[days.length - 1]).filter((e) => days.includes(e.date)));
   const body = $('dashBody');
   if (S.view === 'month') { renderMonth(body, entries); return; }
   if (!entries.length) { body.innerHTML = `<div class="empty">이 기간에는 결강이 없어요</div>`; return; }
